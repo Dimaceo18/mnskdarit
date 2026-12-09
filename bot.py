@@ -3,6 +3,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 import aiohttp, asyncpg
 import search_providers as providers
+import radar
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton
@@ -15,7 +16,7 @@ bot=Bot(TOKEN); dp=Dispatcher(); pool=None; lock=asyncio.Lock()
 IG_QUERIES=[f'site:instagram.com Минск "{phrase}"' for phrase in ('скоро открытие','мы открылись','открываемся','новая кофейня','новый магазин','новый шоурум','новый ресторан','новый салон красоты','новая студия','новый филиал','готовимся к открытию','открытие фитнес клуба','новый бар','новый детский центр')]
 OTHER_QUERIES=['site:threads.net Минск открываемся','Минск открытие нового заведения магазина Instagram','site:onliner.by Минск открытие магазин ресторан','site:tochka.by Минск открытие заведение','site:relax.by Минск новое заведение','Минск торговый центр новый магазин открытие','Минск анонс концерта организатор','Минск новый жилой комплекс старт продаж']
 QUERIES=IG_QUERIES+OTHER_QUERIES
-MENU=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='🔎 Полный поиск'),KeyboardButton(text='📸 Instagram Radar')],[KeyboardButton(text='🔥 Горячие клиенты'),KeyboardButton(text='📂 База')],[KeyboardButton(text='👀 Наблюдение'),KeyboardButton(text='📊 Статистика')],[KeyboardButton(text='🔧 Поисковые API')]],resize_keyboard=True)
+MENU=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='🔎 Полный поиск'),KeyboardButton(text='📸 Instagram Radar')],[KeyboardButton(text='🔥 Горячие клиенты'),KeyboardButton(text='📂 База')],[KeyboardButton(text='👀 Наблюдение'),KeyboardButton(text='📊 Статистика')],[KeyboardButton(text='🔧 Поисковые API')],[KeyboardButton(text='📡 Мониторинг СМИ'),KeyboardButton(text='📢 Telegram Radar')]],resize_keyboard=True)
 async def request(session,method,url,**kw):
     async with session.request(method,url,**kw) as r:
         r.raise_for_status(); return await r.json()
@@ -28,17 +29,19 @@ async def analyze(s,items):
 def kb(i):
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='В работу',callback_data=f'work:{i}'),InlineKeyboardButton(text='Наблюдать',callback_data=f'watch:{i}')],[InlineKeyboardButton(text='Продано',callback_data=f'sold:{i}'),InlineKeyboardButton(text='Пропустить',callback_data=f'skip:{i}')]])
 async def card(row):
-    await bot.send_message(ADMIN,f"#{row['id']} • {row['score']}/100\n{row['name']}\nInstagram: {row['instagram'] or 'не подтверждён'}\nПовод: {row['reason']}\nКонтакт: {row['contact'] or 'не найден'}\nИсточник: {row['source']}\n\nПредложение:\n{row['proposal']}\nСтатус: {row['status']}",reply_markup=kb(row['id']),disable_web_page_preview=True)
-async def scan(insta=False):
-    if lock.locked(): return await bot.send_message(ADMIN,'Поиск уже выполняется.')
+    await bot.send_message(ADMIN,f"#{row['id']} • {row['score']}/100\n{row['name']}\nInstagram: {row['instagram'] or 'не подтверждён'}\nПовод: {row['reason']}\nКонтакт: {row['contact'] or 'не найден'}\nДата: {row['published_at'] or 'не подтверждена (старая запись)'}\nИсточник: {row['source']}\n\nПредложение:\n{row['proposal']}\nСтатус: {row['status']}",reply_markup=kb(row['id']),disable_web_page_preview=True)
+async def scan(insta=False, mode="search"):
+    # Queue concurrent scheduled scans instead of dropping them.
     async with lock:
         added=errors=0
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=90)) as s:
-            for q in (IG_QUERIES if insta else QUERIES):
+            for q in (radar.SITES if mode=="sites" else radar.CHANNELS if mode=="telegram" else IG_QUERIES if insta else QUERIES):
                 try:
-                    items=await search(s,q)
+                    items=await radar.website(s,q) if mode=="sites" else await radar.telegram(s,q) if mode=="telegram" else await search(s,q)
+                    items=[z for z in items if radar.fresh(z.get("published"),2 if mode=="sites" else 7 if mode=="telegram" or "instagram.com" not in q else 30)]
                     if not items: continue
                     urls={x['url'] for x in items}
+                    dates={x["url"]:radar.date(x["published"]) for x in items}
                     for x in await analyze(s,items):
                         if not isinstance(x,dict) or x.get('source') not in urls or not x.get('name'): continue
                         score=max(0,min(100,int(x.get('score',0))))
@@ -48,7 +51,7 @@ async def scan(insta=False):
                         if not re.fullmatch(r'[a-z0-9_.]{1,30}',handle) or handle in ('p','reel','explore','stories'): handle=''
                         if handle and not any(handle in (z['url']+' '+z['snippet']).lower() for z in items): handle=''
                         name=str(x['name'])[:200]; key=handle or re.sub(r'[^\w]','',name.lower())
-                        row=await pool.fetchrow('INSERT INTO leads (key,name,instagram,reason,source,score,proposal,contact) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING RETURNING *',key,name,'https://instagram.com/'+handle if handle else '',str(x.get('reason',''))[:700],x['source'],score,str(x.get('proposal',''))[:1000],str(x.get('contact',''))[:300])
+                        row=await pool.fetchrow('INSERT INTO leads (key,name,instagram,reason,source,score,proposal,contact,published_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING RETURNING *',key,name,'https://instagram.com/'+handle if handle else '',str(x.get('reason',''))[:700],x['source'],score,str(x.get('proposal',''))[:1000],str(x.get('contact',''))[:300],dates[x['source']])
                         if row: added+=1; await card(row)
                 except Exception:
                     errors+=1; logging.exception('Search failed: %s',q)
@@ -61,6 +64,9 @@ async def start(m:Message): await m.answer('ZARAZ SALES • поиск рекл�
 @dp.message(F.from_user.id==ADMIN,F.text.in_(['🔎 Полный поиск','📸 Instagram Radar']))
 async def run(m:Message):
     await m.answer('Запускаю поиск.'); await scan(m.text=='📸 Instagram Radar')
+@dp.message(F.from_user.id==ADMIN,F.text.in_(["📡 Мониторинг СМИ","📢 Telegram Radar"]))
+async def direct(m:Message):
+    await m.answer("Запускаю мониторинг."); await scan(mode="sites" if m.text=="📡 Мониторинг СМИ" else "telegram")
 @dp.message(F.from_user.id==ADMIN,F.text.in_(['🔥 Горячие клиенты','📂 База','👀 Наблюдение']))
 async def show(m:Message):
     condition={'🔥 Горячие клиенты':"score>=80 AND status='new'",'📂 База':'TRUE','👀 Наблюдение':"status='watch'"}[m.text]
@@ -78,8 +84,9 @@ async def main():
     global pool
     pool=await asyncpg.create_pool(os.environ['DATABASE_URL'],min_size=1,max_size=4)
     await pool.execute('''CREATE TABLE IF NOT EXISTS leads(id BIGSERIAL PRIMARY KEY,key TEXT UNIQUE NOT NULL,name TEXT,instagram TEXT,reason TEXT,source TEXT,score INTEGER,proposal TEXT,contact TEXT,status TEXT DEFAULT 'new',created_at TIMESTAMPTZ DEFAULT now())''')
+    await pool.execute("ALTER TABLE leads ADD COLUMN IF NOT EXISTS published_at TIMESTAMPTZ")
     await providers.init(pool)
-    scheduler=AsyncIOScheduler(timezone=ZoneInfo('Europe/Minsk')); scheduler.add_job(scan,'interval',hours=3,max_instances=1); scheduler.add_job(report,'cron',hour=9,minute=0); scheduler.start()
+    scheduler=AsyncIOScheduler(timezone=ZoneInfo('Europe/Minsk')); scheduler.add_job(scan,'interval',hours=3,max_instances=1); scheduler.add_job(scan,'interval',minutes=30,kwargs={'mode':'sites'},id='sites'); scheduler.add_job(scan,'interval',minutes=30,kwargs={'mode':'telegram'},id='telegram'); scheduler.add_job(report,'cron',hour=9,minute=0); scheduler.start()
     try: await dp.start_polling(bot)
     finally: scheduler.shutdown(wait=False); await pool.close()
 if __name__=='__main__': asyncio.run(main())
