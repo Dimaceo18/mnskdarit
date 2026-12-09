@@ -13,14 +13,14 @@ def fresh(s,days):
 async def get(s,u):
     async with s.get(u,timeout=20) as r:
         r.raise_for_status(); return await r.text(errors='replace')
-async def telegram(s,channel):
+async def telegram(s,channel,days=3):
     root=html.fromstring(await get(s,'https://t.me/s/'+channel)); out=[]
     for node in root.xpath('//div[contains(@class,"tgme_widget_message ")]'):
         dates=node.xpath('.//time/@datetime'); urls=node.xpath('.//a[contains(@class,"tgme_widget_message_date")]/@href'); body=node.xpath('.//div[contains(@class,"tgme_widget_message_text")]')
-        if dates and urls and body and fresh(dates[0],7):
+        if dates and urls and body and fresh(dates[0],days):
             out.append(dict(url=urls[0],title=channel,snippet=body[0].text_content()[:4000],published=dates[0]))
     return out
-async def website(s,host):
+async def website(s,host,days=2):
     base='https://'+host+'/'; root=html.fromstring(await get(s,base)); links=[]
     for a in root.xpath('//a[@href]'):
         u=urljoin(base,a.get('href')).split('#')[0]; p=urlparse(u)
@@ -32,7 +32,7 @@ async def website(s,host):
             if not ds:
                 for raw in r.xpath('//script[@type="application/ld+json"]/text()'):
                     ds+=re.findall(r'"datePublished"\s*:\s*"([^"]+)"',raw)
-            if not ds or not fresh(ds[0],2): continue
+            if not ds or not fresh(ds[0],days): continue
             title=' '.join(r.xpath('//h1//text()') or r.xpath('//title/text()')); body=' '.join(r.xpath('//article//p//text()') or r.xpath('//main//p//text()') or r.xpath('//meta[@name="description"]/@content'))
             out.append(dict(url=u,title=title,snippet=body[:5000],published=ds[0]))
         except Exception as e: logging.info('Article unavailable %s: %s',u,type(e).__name__)
